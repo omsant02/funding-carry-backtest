@@ -19,28 +19,48 @@ Hyperliquid API
 CSV files in data/raw  (saved exactly as received, never edited)
    │  Step 02: we load the CSV files into a database
    ▼
-Table raw_funding in data/funding.duckdb
+Table raw_funding in data/funding.duckdb  (the original data, never changed)
    │  Step 03: we measure the time between payments, using SQL
    ▼
-Findings (see "What the data shows" below)
-   │  Step 04 (next): we build a clean table for the calculations
+Findings: 8-hour payments, then hourly payments, and 3 missing payments
+   │  Step 04: we build a clean table from raw_funding
    ▼
-Strategy, then costs, then profit and loss, then metrics, then the report
+Table clean_funding in the same database file  (used for all calculations)
+   │  Next: strategy, costs, profit and loss, metrics
+   ▼
+Report
 ```
 
 ## What the data shows
 
-Data as of 27 Nov 2026. Everything below comes from our own checks (step 03).
+Data as of 27 Nov 2026. Everything below comes from our own checks.
 
 - **12 May 2023, 00:00 UTC:** the first funding payment in the API, for both BTC and ETH.
 - **12 May to 8 June 2023:** one payment every 8 hours, 82 payments in total. BTC funding is negative for the first 16 of them (until 17 May), so a carry trade would have paid money in that time.
 - **8 June 2023:** the last 8-hour payment is at 00:00 and the first hourly payment is at 01:00. From here, payments come every hour. Each payment is one eighth of the size, so a quiet market pays about 0.03% a day before and after.
-- **2 July 2023, 15 August 2024 and one date in between:** one hourly payment is missing each time. That is 3 missing payments, on the same dates for BTC and ETH.
+- **3 hourly payments are missing**, at the same times for BTC and ETH: 20:00 on 2 July 2023, 20:00 on 23 August 2023 and 13:00 on 15 August 2024.
 - **26 November 2026, 11:00 to 18:00:** BTC funding is negative for several hours in a row.
 - **27 November 2026, 09:00 UTC:** the latest payment in our data.
 - There are no duplicate payments.
 
 **Checked against other sources:** Hyperliquid's docs say funding is hourly today. Another person's public notes list the same switch on 8 June 2023. We found no official note about when or why it changed, and nothing about the 3 missing payments.
+
+## The clean table
+
+The raw table had three problems: untidy times (like `08:23:53.040`), no information on how long each payment covers, and missing payments that leave no trace. The clean table `clean_funding` fixes all three.
+
+| Column | Meaning |
+|---|---|
+| `coin` | BTC or ETH |
+| `paid_at` | The payment time, rounded to the hour |
+| `funding_rate` | The rate of that payment. Empty if the payment is missing. |
+| `premium` | The premium of that payment. Empty if the payment is missing. |
+| `hours_covered` | How many hours the payment covers: 8 in the early period, 1 after |
+| `is_missing` | True when the payment is missing in the data |
+
+Example: the raw time `2023-05-23 08:23:53.040` becomes `2023-05-23 08:00:00`.
+
+With these columns, the calculations never mix 8-hour and 1-hour payments. Income per day is the rate × 24 ÷ `hours_covered`. Missing payments are visible, not silent.
 
 More detail is in [`docs/build_log.md`](docs/build_log.md).
 
@@ -53,6 +73,7 @@ uv sync
 uv run python -m pipeline.step01_fetch_funding     # takes about 5 minutes, downloads and saves the CSV files
 uv run python -m pipeline.step02_load_raw          # loads the CSV files into DuckDB
 uv run python -m pipeline.step03_check_intervals   # prints the first 50 and last 50 payments and a summary
+uv run python -m pipeline.step04_clean_funding     # builds clean_funding and prints checks
 ```
 
 ## Steps so far
@@ -62,6 +83,7 @@ uv run python -m pipeline.step03_check_intervals   # prints the first 50 and las
 | 01 | `pipeline/step01_fetch_funding.py`, `funding_carry/hyperliquid.py` | Downloads all funding payments for BTC and ETH and saves them as CSV files |
 | 02 | `pipeline/step02_load_raw.py` | Loads the CSV files into the DuckDB table `raw_funding` |
 | 03 | `pipeline/step03_check_intervals.py`, `sql/step03_funding_gaps.sql` | Measures the hours between payments and prints a summary |
+| 04 | `pipeline/step04_clean_funding.py`, `sql/step04_clean_funding.sql` | Builds the clean table `clean_funding` and prints checks |
 
 ## Folder layout
 
@@ -82,7 +104,7 @@ uv run python -m pipeline.step03_check_intervals   # prints the first 50 and las
 
 ## Status
 
-Data stage: steps 01 to 03 are done. Next is step 04, the clean funding table.
+Data stage: steps 01 to 04 are done. Next: decide what else the strategy needs (a lending rate to compare against, and possibly prices for the costs), then write the strategy rule.
 
 ## Sources
 
