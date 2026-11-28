@@ -32,7 +32,15 @@ Table carry_always_on and a chart  (gross yield, before costs)
    │  Step 06: subtract fees and slippage, divide by the capital needed
    ▼
 Table carry_totals and printed tables  (net yield)
-   │  Next: lending-rate comparison, strategy rule, metrics
+   │
+   │  Step 07a: download the HLP vault history and today's lending rates
+   │            from the Hyperliquid API  ──► JSON files in data/raw
+   │  Step 07b: download daily yield history of three pools from DefiLlama
+   │            ──► CSV files in data/raw
+   │  Step 07c: clean the DefiLlama pools, then put the net carry next to
+   │            Aave, HLP and Hyperliquid Earn  ──► printed tables only
+   ▼
+Next: strategy rule, metrics
    ▼
 Report
 ```
@@ -171,9 +179,108 @@ In dollars, for $1,000 of coin and a $1,000 short at 5x (capital $1,200) with 5 
 
 Not modelled: liquidation of the short if the price rises, the fee of the spot leg in 2023 (we use Hyperliquid's spot fee as an assumption), and Hyperliquid's portfolio margin.
 
+## Comparison with alternatives (step 07)
+
+**Question of this step:** the carry earned 11.70% a year on capital (BTC, 5x). Is that more or less than what the same dollar would have earned in simpler places? Step 07 does not change the carry. It only puts the step 06 numbers next to three alternatives. Later steps do not depend on it.
+
+| Alternative | What it is | Where the numbers come from | History we have |
+|---|---|---|---|
+| Aave v3 USDC (Ethereum) | Lending dollars on Aave, a large lending market. Not a Hyperliquid product. | DefiLlama daily yield history | 6 Feb 2023 to 28 Nov 2026 |
+| Hyperliquid Earn | Hyperliquid's own USDC lending. Borrowers pay interest to suppliers. | DefiLlama daily yield history, and today's rate from the Hyperliquid API | 21 Oct to 28 Nov 2026 only |
+| HLP vault | Hyperliquid's own vault. It makes markets, takes over liquidations and collects a share of trading fees. Deposits are locked for 4 days after the latest deposit. | Hyperliquid API `vaultDetails` (profit and size over time), and DefiLlama daily rate | `vaultDetails`: 10 May 2023 to 28 Nov 2026, one point about every 14 days. DefiLlama: 21 Oct to 28 Nov 2026 |
+
+Hyperliquid does not publish a history of its lending rates. Its API gives today's rate only, and its public data archive has no lending rates and no vault performance. This is why Hyperliquid Earn has 5 weeks of history from DefiLlama and nothing longer.
+
+**Words.**
+
+| Word | Meaning here |
+|---|---|
+| APY / APR | A yearly rate, in % a year. DefiLlama's column is called `apy` and the Hyperliquid vault field is called `apr`. We treat both as % a year and do not adjust for compounding. |
+| TVL | Money in the pool. For Hyperliquid Earn the DefiLlama value looks like supplied minus borrowed (our reading, not confirmed). |
+| Quoted rate | A rate shown on a given day. It is not a promise and not what was earned. |
+| Realized | What the vault actually earned between two points, from its profit history. |
+| Excess | Carry minus the alternative, in the same year, in percentage points. |
+| Per $1 of capital | Every number in step 07 is % a year on one dollar of capital, so they can be compared. |
+
+**How the data moves in step 07.**
+
+1. **Download (07a, 07b).** Raw files are saved as received in `data/raw/` and never edited.
+2. **Clean (07c).** Four rules for the DefiLlama pools, one rule for the vault history.
+3. **Compare (07c).** The carry per year (the `per_year` table from step 06, before the one-off cost) is set next to each alternative. Nothing is written to the database. The tables are only printed.
+
+**Cleaning rules.** The 5 weeks of Hyperliquid pools and the 3.8 years of Aave were checked the same way.
+
+| Problem | Rule | Found |
+|---|---|---|
+| Two rows for the same day | Keep the last one | 0 |
+| A day missing between the first and last date | Count it, change nothing | 0 |
+| A day when the pool held less than $1M | Drop that day. Tiny pools give noisy rates. | Aave: 4 days. One of them, 30 Jul 2023, showed 56.68% on a $196K pool. The other 3 fall in 2026, when the pool held hundreds of millions, so they look like data glitches. We did not inspect them. |
+| A rate of exactly 0.0 | Treat as missing and drop that day | HLP (DefiLlama): 8 days in a row, 1 to 8 Nov 2026, while its size looked normal. We think this is a reporting gap. We have not verified it. |
+| HLP vault history: a gap between two points where the vault started under $1M | Skip that gap | 1 gap, 9 Aug 2023 (vault $0.97M, +35.8% in 14 days). 2023 went from 17 gaps and 100.40% to 16 gaps and 38.75%. |
+
+| Pool (DefiLlama) | Rows before | Days dropped, pool under $1M | Days dropped, rate 0.0 | Rows after | Mean rate before | Mean rate after |
+|---|---|---|---|---|---|---|
+| Aave v3 USDC (Ethereum) | 1,392 | 4 | 0 | 1,388 | 4.69% | 4.64% |
+| Hyperliquid Earn (USDC) | 39 | 0 | 0 | 39 | 3.66% | 3.66% |
+| HLP vault | 39 | 0 | 8 | 31 | 11.11% | 13.98% |
+
+**How the HLP realized yield is computed.** `vaultDetails` gives two lists: the vault's value and its total profit so far. For each gap between two points: gap return = (profit at the end − profit at the start) ÷ vault value at the start. We use profit, not the change in value, so that deposits and withdrawals do not look like gains or losses. Per year: the sum of gap returns ÷ days covered × 365, with no compounding. This is a rough measure. A deposit or withdrawal in the middle of a 14-day gap is not seen.
+
+**Dates and units.** All rates are in % a year per $1 of capital. The carry columns are the 5x yield on capital from step 06, before the one-off cost of 0.43% (about 0.47% a year over 2026's 330 days). The 2023 row of every table starts on 8 June 2023. The carry data ends on 27 Nov 2026, and the alternatives end on 28 Nov 2026.
+
+**Result 1: carry against Aave** (Aave = average of its daily rates, in the same dates as the carry)
+
+| Year | Carry BTC | Carry ETH | Aave mean | Aave median | Carry − Aave, BTC | Carry − Aave, ETH |
+|---|---|---|---|---|---|---|
+| 2023 (206 days) | 13.70% | 19.57% | 4.62% | 3.21% | +9.08 | +14.95 |
+| 2024 | 20.11% | 18.37% | 7.17% | 6.57% | +12.94 | +11.20 |
+| 2025 | 8.86% | 7.11% | 4.12% | 3.88% | +4.74 | +2.99 |
+| 2026 (329 days) | 4.66% | 4.78% | 3.37% | 3.28% | +1.29 | +1.41 |
+
+- The carry is above Aave in every year, and the gap gets smaller each year: from 9 to 15 points in 2023 to about 1.3 points in 2026.
+- The one-off cost is not subtracted here. Spread over 2026 it is about 0.47 points a year.
+- The 5 highest Aave days after cleaning are 41.40% (2 Dec 2024, a $47M pool), 29.44% (5 Dec 2024), 21.53% (30 Mar 2024), 19.81% (8 Dec 2024) and 18.54% (14 Mar 2024). These happened on pools of $46M to $119M, so we kept them.
+
+**Result 2: carry against the HLP vault's realized profit**
+
+| Year | Gaps used | Days | HLP realized | Carry BTC | Carry ETH | Carry − HLP, BTC | Carry − HLP, ETH |
+|---|---|---|---|---|---|---|---|
+| 2023 | 16 | 189.0 | 38.75% | 13.70% | 19.57% | −25.05 | −19.18 |
+| 2024 | 28 | 357.0 | 61.67% | 20.11% | 18.37% | −41.56 | −43.30 |
+| 2025 | 28 | 371.0 | 17.55% | 8.86% | 7.11% | −8.69 | −10.44 |
+| 2026 | 25 | 338.4 | 10.28% | 4.66% | 4.78% | −5.62 | −5.50 |
+
+- The vault earned more than the carry in every year.
+- The biggest single gaps since June 2023: 17.84% in the 14 days to 10 Jan 2024 (vault $11.4M), 9.70% in the 14 days to 15 Oct 2025 (vault $427M), 7.17% to 20 Mar 2024, 7.00% to 4 Feb 2026 and 6.27% in the 7 days to 22 Nov 2023. We have not looked into what caused them.
+- The two are not the same kind of return. The carry holds a hedged position. The vault takes market-making and liquidation risk and has a 4-day lockup.
+
+**Result 3: the last 5 weeks, same dates** (22 Oct to 28 Nov 2026)
+
+| What | Yield per year |
+|---|---|
+| Carry BTC, on capital (36.4 days) | 6.74% |
+| Carry ETH, on capital (36.4 days) | 3.76% |
+| Hyperliquid Earn, mean of daily rates | 3.66% |
+| Aave USDC, mean of daily rates | 4.04% |
+| HLP, mean of DefiLlama daily rates (the 8 zero days removed) | 14.33% |
+| HLP realized, vault `month` series (starts 28 Oct) | 18.11% |
+
+- The two HLP lines differ because their windows differ: the DefiLlama rate was about 3.5% on 21 to 23 Oct and about 14.6% by the end of November. If the 8 zero days were real zeros, the DefiLlama mean would be 11.31%.
+- Today's Hyperliquid lending rates, straight from the API (28 Nov 2026): USDC 2.62% a year (58% of the pool is borrowed, borrow rate 5%), USDT0 1.52%, USDH 0.58%, HYPE 0% and UBTC 0% (nobody borrows them).
+
+**Limits of this step.**
+
+- Hyperliquid lending (Earn) has only 5 weeks of history. No claim about other periods.
+- DefiLlama's HLP rate is the API's `apr` field saved once a day. How the API computes it is not in the docs.
+- HLP realized yield uses points 14 days apart. Deposits and withdrawals inside a gap are not seen, and the vault was small in 2023.
+- The 8 zero-rate days are treated as missing. This is a choice, not a verified fact.
+- Aave is on Ethereum, not on Hyperliquid. We did not search for the best lending market. HyperLend, Felix and other lending apps on Hyperliquid's EVM chain were left out.
+- The one-off 0.43% cost is not subtracted from the carry in these tables.
+- Risks differ: the carry can be liquidated if the price rises (not modelled), the vault can lose money and locks deposits for 4 days, lending carries the risk of the lending app.
+
 ## Run it
 
-Run each command from the main folder of the repo. Numbers are as of 27 Nov 2026. The data keeps growing, so later runs differ slightly.
+Run each command from the main folder of the repo. Numbers are as of 27 Nov 2026 (step 07: 28 Nov 2026). The data keeps growing, so later runs differ slightly.
 
 **Set up the environment**
 
@@ -231,6 +338,30 @@ uv run python -m pipeline.step06_net_carry
 
 You should see: a check that gross earned matches step 05 (BTC 49.21, ETH 49.15), the cost of one round trip (0.23%, 0.43%, 0.63%), an 18-row grid of net yields (2 coins × 3 slippage levels × 3 leverages), a per-year table, and the $1,000 example.
 
+**Step 07a: download the HLP vault history and today's lending rates**
+
+```
+uv run python -m pipeline.step07a_fetch_alternatives
+```
+
+You should see: three lines `saved data/raw/hl_spot_meta.json`, `hl_hlp_vault_details.json` and `hl_borrow_lend_reserves.json`; `USDC token index: 0`; an HLP block with a table of 8 intervals (the `allTime` row has 104 points from 2023-05-10 to 2026-11-28); a lending table with 5 tokens; and the line `USDC supply rate now: 2.62% a year`.
+
+**Step 07b: download the DefiLlama yield history**
+
+```
+uv run python -m pipeline.step07b_fetch_defillama
+```
+
+You should see: three blocks. `hl_earn_usdc` and `hl_hlp_usdc` have 39 rows each (2026-10-21 to 2026-11-28). `aave_v3_usdc_ethereum` has 1,392 rows (2023-02-06 to 2026-11-28). Each block shows the saved CSV, the rate statistics and the first and last 3 rows.
+
+**Step 07c: clean and compare**
+
+```
+uv run python -m pipeline.step07c_compare
+```
+
+You should see: five sections. Table 0 is the cleaning report (Aave 4 days dropped, HLP 8 days dropped). Table 1 is carry against Aave per year. Table 2 is carry against HLP per year. Table 3 is the last 5 weeks. Table 4 lists the 5 highest Aave days and the 5 biggest HLP gaps.
+
 ## Steps so far
 
 | Step | Files | What it does |
@@ -241,15 +372,18 @@ You should see: a check that gross earned matches step 05 (BTC 49.21, ETH 49.15)
 | 04 | `pipeline/step04_clean_funding.py`, `sql/step04_clean_funding.sql` | Builds the clean table `clean_funding` and prints checks |
 | 05 | `pipeline/step05_carry_always_on.py`, `sql/step05_carry_always_on.sql` | Builds `carry_always_on`: income, running total and drawdown per hour. Prints yield tables and saves a chart |
 | 06 | `pipeline/step06_net_carry.py`, `sql/step06_carry_totals.sql`, `funding_carry/costs.py` | Takes off fees and slippage and divides by the capital needed. Prints net yield tables |
+| 07a | `pipeline/step07a_fetch_alternatives.py`, `funding_carry/hl_info.py` | Downloads the HLP vault history, today's lending rates and the token list from the Hyperliquid API |
+| 07b | `pipeline/step07b_fetch_defillama.py`, `funding_carry/defillama.py` | Downloads the daily yield history of Aave, Hyperliquid Earn and HLP from DefiLlama |
+| 07c | `pipeline/step07c_compare.py`, `funding_carry/alternatives.py` | Cleans the DefiLlama pools and prints the carry next to each alternative |
 
 ## Folder layout
 
-- `funding_carry/` holds code that other files import, such as the Hyperliquid API client and the fee numbers.
+- `funding_carry/` holds code that other files import, such as the Hyperliquid API client, the DefiLlama client and the fee numbers.
 - `pipeline/` holds the numbered steps that you run, in order.
 - `sql/` holds the SQL queries, numbered like the steps.
 - `tests/` holds the tests, including one that checks the strategy never uses future data.
 - `docs/` holds the build log, the figures and, later, the final report.
-- `data/` holds the downloaded CSV files and the database. It is not stored in git.
+- `data/` holds the downloaded files (CSV and JSON) and the database. It is not stored in git.
 
 ## Plan
 
@@ -261,7 +395,7 @@ You should see: a check that gross earned matches step 05 (BTC 49.21, ETH 49.15)
 
 ## Status
 
-Data stage: steps 01 to 04 are done. Step 05 (the always-on carry, gross) and step 06 (costs and capital) are done. Next: a lending-rate comparison, then the strategy rule.
+Data stage: steps 01 to 04 are done. Step 05 (the always-on carry, gross), step 06 (costs and capital) and step 07 (comparison with alternatives) are done. Next: the strategy rule.
 
 ## Sources
 
@@ -269,3 +403,8 @@ Data stage: steps 01 to 04 are done. Step 05 (the always-on carry, gross) and st
 - Public notes that list the same 8-hour to hourly switch: https://github.com/JohnGavin/historical/issues/1072
 - Hyperliquid docs on fees (read on 28 Nov 2026): https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees
 - Hyperliquid docs on portfolio margin (read, not modelled): https://hyperliquid.gitbook.io/hyperliquid-docs/trading/portfolio-margin
+- Hyperliquid docs on the info endpoint (read on 28 Nov 2026): https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint
+- Hyperliquid docs on protocol vaults, including HLP and the 4-day lockup (read on 28 Nov 2026): https://hyperliquid.gitbook.io/hyperliquid-docs/hypercore/vaults/protocol-vaults
+- Hyperliquid docs on historical data (read on 28 Nov 2026): https://hyperliquid.gitbook.io/hyperliquid-docs/historical-data
+- DefiLlama pages for Hyperliquid Earn and HLP (read on 28 Nov 2026): https://defillama.com/protocol/hyperliquid-earn and https://defillama.com/protocol/hyperliquid-hlp
+- DefiLlama yield history endpoint used by step 07b: https://yields.llama.fi/chart/{pool id}
