@@ -393,7 +393,7 @@ How to read the three yield columns: `gross` is before costs, on the notional. `
   - `uv run python -m pipeline.step07b_fetch_defillama`
   - `uv run python -m pipeline.step07c_compare`
 - **Output:** six raw files in `data/raw/` (`hl_spot_meta.json`, `hl_hlp_vault_details.json`, `hl_borrow_lend_reserves.json`, `defillama_hl_earn_usdc.csv`, `defillama_hl_hlp_usdc.csv`, `defillama_aave_v3_usdc_ethereum.csv`) and printed tables. Nothing is written to the database.
-- **Commits:** 56b38af (the downloads, 07a and 07b), and the commit that adds 07c with these docs (see `git log`).
+- **Commits:** 56b38af (the downloads, 07a and 07b), 2670414 (07c with these docs).
 
 **Words used in this step**
 
@@ -594,3 +594,272 @@ The two HLP lines differ because their windows differ. The DefiLlama rate was ab
 - The one-off 0.43% cost is not subtracted from the carry in these tables.
 - Risks differ: the carry can be liquidated if the price rises (not modelled), the vault can lose money and locks deposits for 4 days, and lending carries the risk of the lending app.
 - A yield comparison is not a risk-adjusted comparison. That comes with the metrics step.
+
+## Step 08: strategy rules and the no-look-ahead test
+
+- **Goal:** find out whether a rule that steps out of the carry when funding looks bad beats the always-on carry after costs. Step 08 uses the development period only. The test period is not read.
+- **Files:**
+  - `funding_carry/split.py`: the dates of the two periods, the window lengths and the thresholds. Fixed before any result was seen.
+  - `sql/step08a_signal_check.sql`: builds the table `signal_dev` (past averages and next-24-hour average for every hour).
+  - `funding_carry/signals.py`: ON/OFF decision, correlation, group summary and flip count.
+  - `pipeline/step08a_signal_check.py`: runs the SQL and prints the checks.
+  - `funding_carry/backtest.py`: income, costs and net result of one rule.
+  - `pipeline/step08b_rule_backtest.py`: runs the six rules and always-on and prints the comparison.
+  - `tests/test_no_lookahead.py`: the no-look-ahead test.
+- **Run (28 Nov 2026):**
+  - `uv run python -m pipeline.step08a_signal_check`
+  - `uv run python -m pipeline.step08b_rule_backtest`
+  - `uv run python -m tests.test_no_lookahead`
+- **Output:** the table `signal_dev` in `data/funding.duckdb` (rebuilt on every run of 08a) and printed tables. 08b and 08c store nothing.
+- **Commit:** see `git log` (added together with these docs).
+
+### Why we start here (the thinking)
+
+**Why always-on is the benchmark.** One entry, one exit, no decisions. It is the simplest version of the trade. A rule is only worth having if it beats this after costs.
+
+**Why we expected funding to be positive most of the time.** There are two reasons.
+
+1. *The formula (Hyperliquid docs, read on 28 Nov 2026).* Funding = average premium + clamp(interest − premium, −0.0005, 0.0005). The interest part is 0.01% per 8 hours, paid hourly at one eighth, which is 0.0000125 per hour (10.95% a year without compounding, the same number as in step 03). The premium is how far the perp trades from the oracle (reference) price, sampled every 5 seconds and averaged over the hour. Our own reading, not a statement in the docs: when the premium is within 0.05% of the interest, the clamp makes the two terms add up to the interest. So whenever the perp trades close to the oracle price, funding sits at the fixed default, which is positive. Funding only falls below the default when the perp trades clearly below the oracle price, and below zero when it trades more than 0.05% under it.
+2. *The research.* We found no public onboarding curriculum from a trading firm, so we used papers. They are listed in the table below.
+
+**What our own data says.** We checked the claim on our own hourly payments (BTC, from 8 June 2023):
+
+| Period | Hours with negative funding | Share |
+|---|---|---|
+| 8 Jun 2023 to 27 Nov 2026 | 3,816 of 30,441 | 12.5% |
+| 2024 | 339 of 8,784 | 3.9% |
+| 2025 | 783 of 8,760 | 8.9% |
+| 2026 (to 27 Nov) | 1,607 of about 7,930 | 20.3% |
+
+- About 7 hours in 8 had funding at zero or above, so "positive most of the time" holds in our data.
+- The share of negative hours rises every year, and the yearly yield falls (step 05: 24.14%, 10.63%, 5.59% for BTC). This matches the Binance study below, which finds profits shrinking since 2024. It also means the test period (from 1 July 2025) is harder than the development period.
+
+**Where the data comes from.** Funding history comes from the Hyperliquid API (step 01), 500 payments per request, saved as received in `data/raw/`. It is loaded unchanged into DuckDB (step 02), checked for gaps (step 03) and cleaned into `clean_funding` (step 04). Step 05 turns it into `carry_always_on`, with the hourly income of the always-on carry. Step 08 reads only that table.
+
+**What we read before choosing the design** (read on 28 Nov 2026)
+
+| Source | What it says | How we used it |
+|---|---|---|
+| He, Manela, Ross, von Wachter, "Fundamentals of Perpetual Futures" | Funding arbitrage is not risk-free. Price convergence matters more than funding payments. Deviations shrink over the years. | We do not call the carry risk-free. We do not copy any Sharpe number from the paper as a target. |
+| Schmeling, Schrimpf, Todorov, "Crypto carry" (BIS Working Paper 1087) | Carry is high at times, driven by leveraged traders wanting long positions and limited capital for the hedged trade. | Explains why funding is positive most of the time. Does not tell us the rule. |
+| Study of Binance funding carry (arXiv 2510.14435) | The carry was very profitable in 2020 to 2025 as a whole, but weaker since 2024 and negative in 2025. | We expect the later periods to be harder, which matches our yearly numbers. |
+| Bailey and López de Prado on backtest overfitting and the deflated Sharpe ratio | The more variants you try, the more likely the best one is luck. | We fixed 6 variants before looking and report all of them. |
+| Suhonen, Lennkh, Perez on backtested against live results | Backtests of more complex strategies lose more when run live. | We keep the rule to one input and two settings. |
+
+The standard order of work, taken from these sources and our own judgement: state a hypothesis first, compare against a simple benchmark, check the signal on its own before building the rule, keep few settings, delay every decision by one step, charge costs for every switch, split the history by time, fix the list of variants in advance and log all of them.
+
+### The idea and the choices
+
+**Hypothesis:** funding is persistent. If the last hours paid badly, the next hours are likely to pay badly too, so stepping out after bad funding should avoid some losses. If the hypothesis is wrong, the rule can only add costs.
+
+| Choice | What we chose | Why | What we did not do |
+|---|---|---|---|
+| Signal | Average of the funding income of the past N hours, not counting the current hour | One input, only what was known at the time | Price signals (no price data), machine learning, many inputs |
+| Window N | 24, 72 and 168 hours | Three clearly different speeds: 1 day, 3 days, 1 week | Searching for the best N |
+| Threshold | ON if the past average is at or above 0 ("zero"), or at or above 0.0000125 per hour ("default") | Zero: stay unless funding turned negative. Default: stay only while funding is at least normal. | Other thresholds |
+| Variants | 6 = 3 windows × 2 thresholds | Fixed before looking at any result. All are reported. | Adding variants after seeing results |
+| One-hour lag | The decision for an hour uses only the hours before it | The funding of an hour is not known before it is paid | |
+| When OFF | Earn nothing | Cautious | Lending income while OFF (about 3% a year) |
+| Cost | One round trip (0.43% at 5 bps) per ON stretch | The same cost as step 06. A stretch is one entry and one exit. Always-on is one stretch. | Different costs for entering and leaving |
+| Split | Development 8 Jun 2023 01:00 to 30 Jun 2025 23:00. Test 1 Jul 2025 onward. | Fixed by calendar before any result. The test period is used once, in step 10. | Using the test period in step 08 |
+
+**Toy example, N = 3 hours, threshold zero** (rates in % of notional; "skipped" is what always-on would have earned in an hour where the rule is OFF):
+
+| Hour | Funding | Average of the 3 hours before | Rule | Income earned | Skipped |
+|---|---|---|---|---|---|
+| 4 | −0.00250 | +0.00125 (hours 1 to 3) | ON | −0.00250 | |
+| 5 | −0.00250 | 0.00000 (hours 2 to 4) | ON (0 is not below 0) | −0.00250 | |
+| 6 | −0.00250 | −0.00125 (hours 3 to 5) | OFF | 0 | −0.00250 |
+| 7 | +0.00125 | −0.00250 (hours 4 to 6) | OFF | 0 | +0.00125 |
+| 8 | +0.00125 | −0.00125 (hours 5 to 7) | OFF | 0 | +0.00125 |
+| 9 | +0.00125 | 0.00000 (hours 6 to 8) | ON | +0.00125 | |
+
+The rule paid for two bad hours before stepping out, then stayed out two hours after funding recovered, and the OFF stretch adds one extra entry and exit.
+
+### Step 08a: does recent funding predict the next 24 hours?
+
+**How it works**
+1. The SQL takes `carry_always_on` for the development period (`{dev_start}` and `{dev_end}` are filled in by Python from `split.py`).
+2. For every hour it computes `past_24h`, `past_72h` and `past_168h` with `AVG(income) OVER (... ROWS BETWEEN N PRECEDING AND 1 PRECEDING)`. The window stops one row before the current hour, so the current hour is never used.
+3. It computes `next_24h`, the average of this hour and the next 23, with `ROWS BETWEEN CURRENT ROW AND 23 FOLLOWING`. This is what the signal tries to guess. It is never used for a decision.
+4. It keeps only rows that have a full 168-hour past and a full 24-hour future inside the development period. All windows then use the same rows.
+5. Python adds a check: the script stops if any row is later than 30 June 2025 23:00.
+
+**Dates and rows.** 17,904 rows per coin, from 15 Jun 2023 01:00 to 30 Jun 2025 00:00. The first row is 15 June because 168 hours of past are needed after the first payment (8 Jun 01:00). The last row is 30 June 00:00 because 23 more hours are needed after it. Missing payments are rows with zero income (step 04), so counting rows counts hours: 746 days × 24 hours − 1 + 1 = 17,904.
+
+**Checks**
+- Rows per coin: 17,904 for BTC and ETH.
+- Last row: 2025-06-30 00:00, before the end of the development period.
+- A full round trip at 5 bps costs 0.43% of notional (expected 0.43). This confirms that `costs.round_trip_cost` returns a fraction (0.0043) and that the switch cost used later (half of it, 0.215%) has the right unit.
+
+**Result 1: correlation between the past average and the next-24-hour average** (1 = move together, 0 = unrelated)
+
+| Coin | 24-hour window | 72-hour window | 168-hour window |
+|---|---|---|---|
+| BTC | 0.787 | 0.752 | 0.709 |
+| ETH | 0.797 | 0.768 | 0.736 |
+
+Calculation: for each of the 17,904 rows, take how far each value is from the average of its column, multiply the two distances, add them up and divide by the square root of the product of the summed squared distances. In pandas this is `df["past_24h"].corr(df["next_24h"])`. Worked on 5 rows (past → next: 25→22, 20→18, 5→8, −3→−5, 15→12) it gives 463 ÷ √(515.2 × 436) = 0.977.
+
+**Result 2: what the next 24 hours paid after ON and after OFF** (% of notional a year, hourly average × 8,760)
+
+BTC:
+
+| Window | Threshold | Group | Hours | Share | Next 24 h | Next 24 h negative |
+|---|---|---|---|---|---|---|
+| all | | all hours | 17,904 | 100.0% | 18.63 | 9.9% |
+| 24h | zero | ON | 16,132 | 90.1% | 21.06 | 4.2% |
+| 24h | zero | OFF | 1,772 | 9.9% | −3.53 | 62.0% |
+| 24h | default | ON | 11,448 | 63.9% | 26.69 | 0.6% |
+| 24h | default | OFF | 6,456 | 36.1% | 4.33 | 26.3% |
+| 72h | zero | ON | 16,315 | 91.1% | 20.79 | 4.6% |
+| 72h | zero | OFF | 1,589 | 8.9% | −3.59 | 64.4% |
+| 72h | default | ON | 10,790 | 60.3% | 27.31 | 1.1% |
+| 72h | default | OFF | 7,114 | 39.7% | 5.46 | 23.2% |
+| 168h | zero | ON | 16,482 | 92.1% | 20.63 | 5.2% |
+| 168h | zero | OFF | 1,422 | 7.9% | −4.58 | 63.9% |
+| 168h | default | ON | 11,099 | 62.0% | 26.73 | 1.6% |
+| 168h | default | OFF | 6,805 | 38.0% | 5.41 | 23.4% |
+
+ETH:
+
+| Window | Threshold | Group | Hours | Share | Next 24 h | Next 24 h negative |
+|---|---|---|---|---|---|---|
+| all | | all hours | 17,904 | 100.0% | 18.33 | 11.3% |
+| 24h | zero | ON | 15,875 | 88.7% | 20.90 | 6.2% |
+| 24h | zero | OFF | 2,029 | 11.3% | −1.74 | 51.7% |
+| 24h | default | ON | 10,125 | 56.6% | 28.94 | 0.6% |
+| 24h | default | OFF | 7,779 | 43.4% | 4.52 | 25.3% |
+| 72h | zero | ON | 16,138 | 90.1% | 20.45 | 7.3% |
+| 72h | zero | OFF | 1,766 | 9.9% | −0.95 | 47.9% |
+| 72h | default | ON | 9,373 | 52.4% | 30.38 | 0.5% |
+| 72h | default | OFF | 8,531 | 47.6% | 5.10 | 23.2% |
+| 168h | zero | ON | 16,519 | 92.3% | 19.90 | 8.5% |
+| 168h | zero | OFF | 1,385 | 7.7% | −0.32 | 44.7% |
+| 168h | default | ON | 9,494 | 53.0% | 29.58 | 1.5% |
+| 168h | default | OFF | 8,410 | 47.0% | 5.64 | 22.4% |
+
+How to read a row: BTC, 24h, zero, OFF means that in 1,772 hours (9.9% of the period) the average of the previous 24 hours was below zero. In those hours the next 24 hours paid −3.53% a year on average, and 62.0% of those next-24-hour averages were below zero. The ALL row checks out: 0.901 × 21.06 + 0.099 × (−3.53) = 18.62, close to 18.63.
+
+**Result 3: how often the signal flips and what that would cost** (one flip = half a round trip = 0.215% at 5 bps; the period is 2.04 years)
+
+| Coin | Window | Threshold | Flips | Flips a year | Cost, % a year |
+|---|---|---|---|---|---|
+| BTC | 24h | zero | 102 | 49.9 | 10.73 |
+| BTC | 24h | default | 159 | 77.8 | 16.73 |
+| BTC | 72h | zero | 32 | 15.7 | 3.37 |
+| BTC | 72h | default | 91 | 44.5 | 9.57 |
+| BTC | 168h | zero | 16 | 7.8 | 1.68 |
+| BTC | 168h | default | 55 | 26.9 | 5.79 |
+| ETH | 24h | zero | 138 | 67.5 | 14.52 |
+| ETH | 24h | default | 174 | 85.1 | 18.30 |
+| ETH | 72h | zero | 58 | 28.4 | 6.10 |
+| ETH | 72h | default | 63 | 30.8 | 6.63 |
+| ETH | 168h | zero | 28 | 13.7 | 2.95 |
+| ETH | 168h | default | 39 | 19.1 | 4.10 |
+
+Check on one row: BTC, 24h, zero: 102 ÷ 2.04 = 49.9 flips a year × 0.215% = 10.73%.
+
+**What the numbers show**
+- The signal works. Recent funding predicts the next 24 hours (correlation 0.71 to 0.80), and the shortest window is the best.
+- After OFF with threshold zero, the next day paid below zero (−4.58% to −3.53% a year on BTC) and was negative in about 62% to 64% of cases. After ON it was negative in only 4% to 5%.
+- With threshold zero, OFF covers only 8% to 10% of the hours on BTC. Avoiding −3.5% for 10% of the year saves about 0.35 percentage points a year.
+- With the default threshold, the OFF group still paid +4% to +6% a year, so stepping out gives up income.
+- Flipping costs between 1.68% and 18.30% a year. This is far above the roughly 0.4 points a year that avoiding the negative stretches can save.
+- The overlap note: neighbouring hours share 23 of their 24 hours, so 17,904 rows are much less than 17,904 independent pieces of evidence.
+
+### Step 08b: the six rules against always-on
+
+**How it works**
+1. For one coin, take the rows of `signal_dev`.
+2. For each rule, mark every hour ON or OFF with `is_on` (past average at or above the threshold).
+3. If ON we earn that hour's `income` (it can be negative). If OFF we earn nothing.
+4. The number of ON stretches is counted (a stretch is a run of ON hours). Each stretch costs one round trip, 0.43% at 5 bps, because it has one entry and one exit.
+5. Always-on is one stretch, so it pays 0.43% once.
+6. Everything is turned into % of notional a year by dividing by the years covered (17,904 ÷ 8,760 = 2.04).
+
+**Units and dates.** % of notional a year, before dividing by capital, so not the "on capital" numbers of step 06. 15 Jun 2023 to 30 Jun 2025, 5 bps of slippage. The always-on net here (BTC 18.42%) is higher than step 06's 14.04% because this is a different part of history: it includes the strong year 2024 (24.14% gross) and leaves out the weak 2026.
+
+| Coin | Strategy | ON share | ON stretches | Income while ON | Skipped while OFF | Cost | Net | Net vs always-on |
+|---|---|---|---|---|---|---|---|---|
+| BTC | always on | 100.0% | 1 | 18.63 | 0.00 | 0.21 | 18.42 | 0.00 |
+| BTC | 24h, zero | 90.1% | 52 | 19.22 | −0.58 | 10.94 | 8.28 | −10.14 |
+| BTC | 24h, default | 63.9% | 80 | 17.43 | 1.20 | 16.83 | 0.60 | −17.82 |
+| BTC | 72h, zero | 91.1% | 17 | 19.11 | −0.48 | 3.58 | 15.54 | −2.88 |
+| BTC | 72h, default | 60.3% | 46 | 16.75 | 1.88 | 9.68 | 7.07 | −11.35 |
+| BTC | 168h, zero | 92.1% | 9 | 19.05 | −0.42 | 1.89 | 17.16 | −1.26 |
+| BTC | 168h, default | 62.0% | 28 | 16.76 | 1.88 | 5.89 | 10.87 | −7.55 |
+| ETH | always on | 100.0% | 1 | 18.35 | 0.00 | 0.21 | 18.14 | 0.00 |
+| ETH | 24h, zero | 88.7% | 70 | 18.83 | −0.48 | 14.73 | 4.10 | −14.04 |
+| ETH | 24h, default | 56.6% | 88 | 16.74 | 1.61 | 18.51 | −1.77 | −19.91 |
+| ETH | 72h, zero | 90.1% | 30 | 18.65 | −0.30 | 6.31 | 12.34 | −5.80 |
+| ETH | 72h, default | 52.4% | 32 | 16.12 | 2.23 | 6.73 | 9.39 | −8.75 |
+| ETH | 168h, zero | 92.3% | 15 | 18.48 | −0.13 | 3.16 | 15.33 | −2.81 |
+| ETH | 168h, default | 53.0% | 20 | 15.90 | 2.45 | 4.21 | 11.69 | −6.45 |
+
+**Checks**
+- Income while ON plus skipped while OFF is what always-on earned (BTC 24h, zero: 19.22 − 0.58 = 18.64, against 18.63, a rounding difference).
+- Always-on cost: 0.43% ÷ 2.04 years = 0.21% a year.
+- BTC 24h, zero cost: 52 stretches × 0.43% ÷ 2.044 years = 10.94% a year.
+- Net vs always-on for the same row: 0.58 (avoided) − (10.94 − 0.21) (extra cost) = −10.15, printed −10.14 (rounding).
+- Why 08a and 08b show slightly different costs for the same rule (10.73 against 10.94): 08a counts flips × half a round trip, 08b counts stretches × a full round trip. The difference is the first entry and the last exit (0.21% a year), which always-on pays too. 102 flips = 51 exits and 51 re-entries, which makes 52 stretches.
+
+**What the numbers show**
+- **No rule beat always-on.** All twelve rules (6 per coin) are behind by 1.26 to 19.91 percentage points a year.
+- The zero-threshold rules do avoid losses (0.13 to 0.58 points a year), but they pay 1.89 to 14.73 points a year in costs to do it.
+- The default-threshold rules skip income that was still positive (1.20 to 2.45 points a year) and pay costs on top.
+- The slower the rule, the closer it gets to always-on. 168h with threshold zero is the closest on both coins (BTC −1.26, ETH −2.81).
+- BTC and ETH agree.
+- The signal is right but the bad stretches are too rare and too shallow to pay for the exits. Always-on's worst drop in step 05 was only 1.12% (BTC) and 0.94% (ETH).
+
+### Step 08c: the rule never uses the future
+
+**The test.** `tests/test_no_lookahead.py` builds a fake 600-hour funding history for one coin and a second copy that is identical until hour 400 and holds absurd numbers (around −1% an hour) from hour 400 on. It runs the real SQL file and the real `is_on` function on both copies and compares the rows at or before hour 400.
+
+**What must hold**
+- Check 1: the past averages (24, 72, 168) are identical in both copies at or before hour 400. The row at hour 400 is included, which tests the one-hour lag: the decision for hour 400 must not use hour 400 itself.
+- Check 2: the ON/OFF decisions for all six rules are identical at or before hour 400.
+- Control A: the `next_24h` column is not identical in both copies. It looks ahead on purpose, so this proves the garbage really changed the data.
+- Control B: decisions after hour 400 are not identical. This proves the rule does react to data, so the test can fail.
+
+**Run:** `uv run python -m tests.test_no_lookahead`
+
+**Result (28 Nov 2026)**
+
+```
+Rows compared: 233 hours, up to and including 2024-01-17 16:00:00
+Check 1: past averages up to the cut are identical ... PASS
+Check 2: ON/OFF decisions up to the cut are identical ... PASS
+Control A: next-24h (looks ahead on purpose) does change ... PASS
+Control B: decisions after the cut do change ... PASS
+
+ALL PASSED: the rule uses only hours before the one it decides.
+```
+
+233 rows = hours 168 to 400 of the fake history (the first 168 hours have no full past).
+
+### Decisions of step 08
+
+- **We tested the signal before building the rule.** Correlation and the ON/OFF split show whether there is anything to exploit.
+- **Six variants, fixed in advance, all reported.** No variant was added after seeing results.
+- **The development period was fixed by calendar** (until 30 Jun 2025). The test period (from 1 Jul 2025) is not read in this step. It is used once, at the end.
+- **A stretch costs one round trip.** This keeps the cost the same as step 06 and makes always-on the one-stretch case.
+- **OFF earns nothing.** A cautious choice. Lending the cash while OFF is not tested.
+- **We report a negative result as it is.** None of the rules beat always-on, and that goes into the report.
+
+### Limits of step 08
+
+- Development period only, about 2 years. The test period has not been read, so no claim is made yet about data the rules have not seen.
+- No price data. The gain or loss from the coin and the perp price drifting apart (the basis) is not modelled, and rules based on price are not possible.
+- OFF earns nothing. Lending the cash while OFF is not tested. It was not expected to change the result: costs here are far larger than any lending income during the OFF hours.
+- One cost level (5 bps of slippage, taker fees). Maker orders would cost less (0.110% per round trip in step 06's estimate) and were not tested.
+- Reverse carry (short the coin, long the perp, for when funding is negative) is not modelled.
+- Overlapping windows: the 17,904 rows are not independent pieces of evidence.
+- The share of negative-funding hours rises with the years (12.5% over all, 3.9% in 2024, 8.9% in 2025, 20.3% in 2026), so the later test period may behave differently from the development period.
+- Sharpe ratio, worst drop and length of bad stretches are not computed yet. That is step 09.
+
+### Next
+
+- Step 09: metrics (Sharpe ratio, worst drop, length of bad stretches) for always-on and the six rules, on the development period.
+- Step 10: the one-time run on the test period, a sensitivity grid and the log of all variants.
+- Step 11: the report and the limits section.
