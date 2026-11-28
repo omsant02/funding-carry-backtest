@@ -47,7 +47,31 @@ Data as of 27 Nov 2026. Everything below comes from our own checks.
 
 ## The clean table
 
-The raw table had three problems: untidy times (like `08:23:53.040`), no information on how long each payment covers, and missing payments that leave no trace. The clean table `clean_funding` fixes all three.
+The raw table had three problems:
+1. **Untidy times**, like `08:23:53.040`, which won't match an hourly clock.
+2. **Two spacings**: payments every 8 hours at first, then every hour, with rates 8 times different in size.
+3. **Missing payments** that leave no row at all.
+
+The clean table `clean_funding` fixes them without losing or inventing data. Here is a 10-row example (made-up numbers, same problems as the real table):
+
+| Raw time paid | Raw rate | | Clean slot | Clean rate | Hours covered | Missing? |
+|---|---|---|---|---|---|---|
+| 7 Jun 08:00:00 | 0.0001 | → | 7 Jun 08:00 | 0.0001 | 8 | no |
+| 7 Jun 16:23:53 | 0.0001 | → | 7 Jun 16:00 | 0.0001 | 8 | no |
+| 8 Jun 00:00:00 | 0.0001 | → | 8 Jun 00:00 | 0.0001 | 8 | no |
+| 8 Jun 01:00:00 | 0.0000125 | → | 8 Jun 01:00 | 0.0000125 | 1 | no |
+| 8 Jun 02:00:00 | 0.0000125 | → | 8 Jun 02:00 | 0.0000125 | 1 | no |
+| 8 Jun 03:00:00 | 0.0000125 | → | 8 Jun 03:00 | 0.0000125 | 1 | no |
+| (no row) | | → | **8 Jun 04:00** | **empty** | 1 | **yes** |
+| 8 Jun 05:00:00 | 0.0000125 | → | 8 Jun 05:00 | 0.0000125 | 1 | no |
+| 8 Jun 06:00:00 | 0.0000125 | → | 8 Jun 06:00 | 0.0000125 | 1 | no |
+| 8 Jun 07:00:00 | 0.0000125 | → | 8 Jun 07:00 | 0.0000125 | 1 | no |
+| 8 Jun 08:00:00 | 0.0000125 | → | 8 Jun 08:00 | 0.0000125 | 1 | no |
+
+- The late payment (16:23:53) moves to its own slot, 16:00.
+- Both spacings stay. A new column says how many hours each row covers.
+- The hole at 04:00 gets a row, with an empty rate and a flag.
+- 10 rows became 11. Nothing was removed. In the real data, 30,520 rows per coin became 30,523.
 
 | Column | Meaning |
 |---|---|
@@ -58,9 +82,7 @@ The raw table had three problems: untidy times (like `08:23:53.040`), no informa
 | `hours_covered` | How many hours the payment covers: 8 in the early period, 1 after |
 | `is_missing` | True when the payment is missing in the data |
 
-Example: the raw time `2023-05-23 08:23:53.040` becomes `2023-05-23 08:00:00`.
-
-With these columns, the calculations never mix 8-hour and 1-hour payments. Income per day is the rate × 24 ÷ `hours_covered`. Missing payments are visible, not silent.
+**How we compare.** Never by the average of payments, always by income per time: yield per day = sum of rates ÷ hours covered × 24, and per year × 365. Missing payments count as zero income, which is a cautious choice and slightly understates the yield (about 0.001 percentage points on BTC).
 
 More detail is in [`docs/build_log.md`](docs/build_log.md).
 

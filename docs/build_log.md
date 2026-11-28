@@ -84,34 +84,70 @@ The counts add up: 1 + 81 + 30,435 + 3 = 30,520, which is the number of rows in 
 - **Files:** `sql/step04_clean_funding.sql` builds the table. `pipeline/step04_clean_funding.py` runs it and prints checks.
 - **Run:** `uv run python -m pipeline.step04_clean_funding`
 - **Output:** the table `clean_funding` in `data/funding.duckdb`, next to `raw_funding` and the view `funding_gaps`.
+- **Commits:** ec57479 (the step), and a later docs commit that added the example below.
+
+**Where the data is at this point**
+- Step 02 copied the CSV files into the table `raw_funding`. Nothing was changed.
+- Step 03 made the view `funding_gaps`. A view only shows the same data with extra columns (the time since the previous payment). It changes nothing. It is how we found the problems below.
+- Step 04 builds a new table, `clean_funding`. `raw_funding` is not touched.
 
 **The problems in the raw table**
 1. **Untidy times.** A payment for 16:00 is stored as `16:00:00.159`, and one is stored as `08:23:53.040`. Later we want to match funding with prices hour by hour, and times like these would not match.
-2. **No length.** The table doesn't say whether a payment covers 8 hours or 1 hour. Mixing them up would make the yield wrong by 8 times.
+2. **Two spacings in one table.** Early payments come every 8 hours and are 8 times larger. Later payments come every hour. Mixing them in one average would give wrong numbers.
 3. **Missing payments leave no trace.** An hour that was skipped has no row, so nothing warns us. A calculation using "the previous row" would jump 2 hours without anyone noticing.
 
-**What the clean table changes**
+**Example with 10 rows** (made-up numbers with the same problems as the real table, which has 30,520 rows per coin)
 
-| | `raw_funding` (before) | `clean_funding` (after) |
-|---|---|---|
-| Columns | `coin`, `fundingRate`, `premium`, `time` (a number in milliseconds) | `coin`, `paid_at`, `funding_rate`, `premium`, `hours_covered`, `is_missing` |
-| A late payment | `2023-05-23 08:23:53.040` | `2023-05-23 08:00:00` |
-| Length of a payment | not stated | `hours_covered` is 8 or 1 |
-| Missing payments | no row | a row with an empty rate and `is_missing = True` |
+`raw_funding` as downloaded:
 
-Example of the first missing payment, BTC, 2 July 2023:
-
-| paid_at | funding_rate | hours_covered | is_missing |
+| # | time paid | funding rate | what step 03 shows |
 |---|---|---|---|
-| 2023-07-02 19:00 | 0.000071 | 1 | False |
-| 2023-07-02 20:00 | empty | 1 | **True** |
-| 2023-07-02 21:00 | 0.000047 | 1 | False |
+| 1 | 7 Jun 08:00:00 | 0.0001 | |
+| 2 | 7 Jun 16:23:53 | 0.0001 | gap 8 h (really 8.4) |
+| 3 | 8 Jun 00:00:00 | 0.0001 | gap 8 h (really 7.6) |
+| 4 | 8 Jun 01:00:00 | 0.0000125 | gap 1 h, hourly starts |
+| 5 | 8 Jun 02:00:00 | 0.0000125 | gap 1 h |
+| 6 | 8 Jun 03:00:00 | 0.0000125 | gap 1 h |
+| 7 | 8 Jun 05:00:00 | 0.0000125 | **gap 2 h, so 04:00 is missing** |
+| 8 | 8 Jun 06:00:00 | 0.0000125 | gap 1 h |
+| 9 | 8 Jun 07:00:00 | 0.0000125 | gap 1 h |
+| 10 | 8 Jun 08:00:00 | 0.0000125 | gap 1 h |
+
+`clean_funding` after step 04:
+
+| # | slot | funding rate | hours covered | is_missing |
+|---|---|---|---|---|
+| 1 | 7 Jun 08:00 | 0.0001 | 8 | False |
+| 2 | 7 Jun 16:00 | 0.0001 | 8 | False |
+| 3 | 8 Jun 00:00 | 0.0001 | 8 | False |
+| 4 | 8 Jun 01:00 | 0.0000125 | 1 | False |
+| 5 | 8 Jun 02:00 | 0.0000125 | 1 | False |
+| 6 | 8 Jun 03:00 | 0.0000125 | 1 | False |
+| **7** | **8 Jun 04:00** | **empty** | 1 | **True** |
+| 8 | 8 Jun 05:00 | 0.0000125 | 1 | False |
+| 9 | 8 Jun 06:00 | 0.0000125 | 1 | False |
+| 10 | 8 Jun 07:00 | 0.0000125 | 1 | False |
+| 11 | 8 Jun 08:00 | 0.0000125 | 1 | False |
+
+What changed, problem by problem:
+- **Untidy times:** row 2 was paid at 16:23:53 and now sits in the 16:00 slot.
+- **Two spacings:** we kept both. Each row now says how many hours it covers (`hours_covered`). We did not turn 8-hour rows into 8 hourly rows, because that would invent 7 payments we never saw.
+- **Missing payment:** a new row 7 appears for 04:00, with an empty rate and `is_missing = True`.
+- **Row count:** 10 rows became 11. Nothing was removed. In the real table, 30,520 rows became 30,523 per coin.
 
 **How it works**
 1. The real payments get their times rounded to the nearest hour. We add 30 minutes and then cut off the minutes, so `08:23:53` becomes `08:00`.
 2. The SQL lists every payment time that should exist: every 8 hours from 12 May to 8 June 2023, then every hour. The dates come from the step 03 findings.
 3. For each coin, it pairs every payment time with the real payment at that time (a LEFT JOIN). If there is no real payment, the columns stay empty, and that row is marked missing.
 4. It cuts the list at the last real payment.
+
+**How to compare rows and venues.** We never compare the average of payments, because an 8-hour payment and a 1-hour payment are different sizes. We compare income per time:
+- yield per day = sum of rates ÷ hours covered × 24
+- yield per year = yield per day × 365
+
+Check on the example: three 8-hour rows of 0.0001 cover 24 hours and give 0.0003 a day. Hourly rows of 0.0000125 give 0.0000125 × 24 = 0.0003 a day. The same.
+
+A venue that pays every 8 hours (Binance, for example) gets the same table shape with `hours_covered = 8` on every row, so the same formula compares it fairly. Before comparing, we still check for each venue: the same dates, what its rate means (per 8 hours or per hour), and how the rate is capped.
 
 **Checks and results**
 
@@ -126,8 +162,7 @@ Example of the first missing payment, BTC, 2 July 2023:
 The 3 missing payments, the same for BTC and ETH: 2023-07-02 20:00, 2023-08-23 20:00 and 2024-08-15 13:00.
 
 **Decisions**
-- **The 27 early 8-hourly days are kept**, marked `hours_covered = 8`. Nothing is lost and nothing is invented. The backtest can choose its start date. One article says the formula was different in that period, so the backtest may start on 8 June 2023, and the limits section will say so.
-- **The 3 missing payments are added as empty rows** marked `is_missing`. We do not guess a rate. The backtest counts zero income for them. That slightly understates income, but it is only 3 of 30,441 hours.
-- **How to use the columns:** income per day is the rate × 24 ÷ `hours_covered`. A missing row counts as zero income.
+- **The 27 early 8-hourly days are kept**, marked `hours_covered = 8`. Nothing is lost and nothing is invented. One article says the formula was different in that period, so the main backtest starts on 8 June 2023, and the limits section will say so.
+- **The 3 missing payments are added as empty rows** marked `is_missing`. In the clean table the rate stays empty. We do not guess a rate there.
+- **Missing payments count as zero income in the calculations.** The hour stays in the time covered, so the yield is slightly understated. This is the cautious choice, and we use the same rule for every venue. Funding is almost certainly paid every hour, so zero is an assumption, not a fact. The effect is about 3 hours out of 30,441, roughly 0.001 percentage points of yield on BTC. In the 10-row example the same rule moves the daily yield from 0.0003 to 0.0002625, a big change on a tiny sample, but not on the real table.
 - **The raw table is kept.** If anything looks wrong in the clean table, we can compare it with the original.
-- Commit: see `git log`.
