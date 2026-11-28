@@ -173,6 +173,7 @@ The 3 missing payments, the same for BTC and ETH: 2023-07-02 20:00, 2023-08-23 2
 - **Files:** `sql/step05_carry_always_on.sql` builds the table. `pipeline/step05_carry_always_on.py` runs it, prints the results and saves a chart.
 - **Run:** `uv run python -m pipeline.step05_carry_always_on`
 - **Output:** the table `carry_always_on` in `data/funding.duckdb` (61,046 rows, 30,523 per coin), the printed tables below, and the chart `docs/figures/step05_cumulative_funding.png`.
+- **Commit:** a6bd673.
 
 **The idea.** Hold $1 of the coin and short $1 of its perp, every hour. The two price moves cancel, so funding is the only thing left. Each hour we earn the funding rate, or pay it if it is negative.
 
@@ -243,4 +244,136 @@ Worst drop of the running total: BTC −1.120 on 2023-09-18 10:00, ETH −0.937 
 - No fees, no slippage, no capital split.
 - Hyperliquid only.
 - The running total does not show how long a bad stretch lasts. A later metrics step will measure that.
-- Commit: see `git log`.
+
+## Step 06: costs and capital
+
+- **Goal:** take the gross yield from step 05 and subtract what it costs to run the trade, then divide by the cash it needs. The answer is the yield on the cash you lock up.
+- **Files:** `funding_carry/costs.py` holds the fee numbers and the cost of one round trip. `sql/step06_carry_totals.sql` totals the income per coin and year. `pipeline/step06_net_carry.py` runs it and prints the tables.
+- **Run:** `uv run python -m pipeline.step06_net_carry`
+- **Output:** the table `carry_totals` in `data/funding.duckdb` and the printed tables below.
+- **Commit:** see `git log`.
+
+**Words used in this step**
+
+| Word | Meaning |
+|---|---|
+| Notional | The dollar size of the position, for example $1,000 of coin and a $1,000 short. It is not your total cash. |
+| Margin | The cash locked up to hold the short. At 5x it is 1/5 of the notional. |
+| Capital | The cash you lock up: notional plus margin. At 2x, 5x and 10x it is 1.5, 1.2 and 1.1 times the notional. |
+| Basis point (bps) | 0.01%. 5 bps = 0.05%. |
+| Taker | An order that takes liquidity from the book. Costs more than a maker order. We use taker rates, the cautious case. |
+| Slippage | Getting a slightly worse price than the screen shows. |
+
+**Where the numbers come from**
+
+| Cost | Value | Source |
+|---|---|---|
+| Perps taker fee | 0.045% | Hyperliquid fees page, base rate, read on 28 Nov 2026 |
+| Spot taker fee | 0.070% | The same page |
+| Slippage | 0, 5 and 10 bps per trade | Our assumption, not in the docs |
+| Leverage of the short | 2x, 5x and 10x | Our assumption. 5x is the base case. |
+
+One round trip is 4 trades: buy the coin, short the perp, sell the coin, buy back the perp. Fees are 2 × (0.070% + 0.045%) = 0.23% of notional.
+
+**How it works**
+1. The SQL file adds up `income` and `hours_covered` from `carry_always_on` per coin and year. It only uses payments from 8 June 2023, so every row covers one hour.
+2. The Python file adds the years together to get one total per coin.
+3. It subtracts the cost of one round trip from the total earned. The cost is paid once, because the always-on carry opens once and closes once.
+4. It turns the net total into a yearly number: net total ÷ days × 365.
+5. It divides by the capital needed (1 + 1/leverage) to get the yield on the cash you lock up.
+
+**Worked example** (BTC, 5 bps slippage, 5x)
+
+| Step | Calculation | Result |
+|---|---|---|
+| Gross earned in total | from step 05 | 49.21% of notional |
+| Fees, 4 trades | 2 × (0.070% + 0.045%) | 0.23% |
+| Slippage, 4 trades | 4 × 0.05% | 0.20% |
+| Total cost | 0.23% + 0.20% | 0.43% |
+| Net earned in total | 49.21% − 0.43% | 48.78% |
+| Net yield per year on notional | 48.78% ÷ 1,268.4 days × 365 | 14.04% |
+| Capital needed at 5x | 1 + 1/5 | 1.20 |
+| Net yield per year on capital | 14.04% ÷ 1.20 | 11.70% |
+
+**Units.** The total earned (49.21%) covers the whole 1,268.4 days. The yield (14.16%) is per year. A one-off cost is a total, so it must be subtracted from the total first, or first converted to a yearly number (0.43% ÷ 1,268.4 × 365 = 0.124% a year). Both give 14.04%. Subtracting 0.43 directly from a yearly 14.16 would mix the two units.
+
+**Which dates.** The data starts on 12 May 2023. The main backtest starts on 8 June 2023, when hourly payments begin, because the early 8-hour period may have used a different formula. Step 05's "all history" rows and its per-year table use 12 May. Step 06 uses only 8 June. So 2024, 2025 and 2026 are the same in both steps, and 2023 differs: BTC 13.52% in step 05, 16.44% in step 06. The first 16 early BTC payments were negative, which pulled step 05's 2023 down.
+
+**Checks**
+- Gross earned over the hourly period matches step 05: BTC 49.21%, ETH 49.15%, 1,268.4 days.
+- Cost of one round trip: 0.23% at 0 bps, 0.43% at 5 bps, 0.63% at 10 bps.
+- The BTC row with 5 bps and 5x gives 14.04% and 11.70%, the same as the hand calculation above.
+
+**Result: cost of one round trip** (in % of notional)
+
+| Slippage per trade | Fees | Slippage (4 trades) | Total |
+|---|---|---|---|
+| 0 bps | 0.23% | 0.00% | 0.23% |
+| 5 bps | 0.23% | 0.20% | 0.43% |
+| 10 bps | 0.23% | 0.40% | 0.63% |
+
+**Result: net yield, whole hourly period (8 Jun 2023 to 27 Nov 2026), per year**
+
+| Coin | Slippage (bps) | Leverage | Capital needed | Gross yield (%) | Net yield on notional (%) | Net yield on capital (%) |
+|---|---|---|---|---|---|---|
+| BTC | 0 | 2 | 1.5 | 14.16 | 14.10 | 9.40 |
+| BTC | 0 | 5 | 1.2 | 14.16 | 14.10 | 11.75 |
+| BTC | 0 | 10 | 1.1 | 14.16 | 14.10 | 12.81 |
+| BTC | 5 | 2 | 1.5 | 14.16 | 14.04 | 9.36 |
+| BTC | 5 | 5 | 1.2 | 14.16 | 14.04 | 11.70 |
+| BTC | 5 | 10 | 1.1 | 14.16 | 14.04 | 12.76 |
+| BTC | 10 | 2 | 1.5 | 14.16 | 13.98 | 9.32 |
+| BTC | 10 | 5 | 1.2 | 14.16 | 13.98 | 11.65 |
+| BTC | 10 | 10 | 1.1 | 14.16 | 13.98 | 12.71 |
+| ETH | 0 | 2 | 1.5 | 14.14 | 14.08 | 9.38 |
+| ETH | 0 | 5 | 1.2 | 14.14 | 14.08 | 11.73 |
+| ETH | 0 | 10 | 1.1 | 14.14 | 14.08 | 12.80 |
+| ETH | 5 | 2 | 1.5 | 14.14 | 14.02 | 9.35 |
+| ETH | 5 | 5 | 1.2 | 14.14 | 14.02 | 11.68 |
+| ETH | 5 | 10 | 1.1 | 14.14 | 14.02 | 12.74 |
+| ETH | 10 | 2 | 1.5 | 14.14 | 13.96 | 9.31 |
+| ETH | 10 | 5 | 1.2 | 14.14 | 13.96 | 11.63 |
+| ETH | 10 | 10 | 1.1 | 14.14 | 13.96 | 12.69 |
+
+How to read the three yield columns: `gross` is before costs, on the notional. `net on notional` is after costs, on the notional. `net on capital` is the same net, divided by the capital needed. The gross column is the same in every row of a coin.
+
+**Result: per year, on capital at 5x** (fees are one-off, so they are not spread over the years; 2023 starts on 8 June)
+
+| Coin | Year | Days | Gross yield (%) | Yield on capital (%) |
+|---|---|---|---|---|
+| BTC | 2023 | 207.0 | 16.44 | 13.70 |
+| BTC | 2024 | 366.0 | 24.14 | 20.11 |
+| BTC | 2025 | 365.0 | 10.63 | 8.86 |
+| BTC | 2026 | 330.4 | 5.59 | 4.66 |
+| ETH | 2023 | 207.0 | 23.48 | 19.57 |
+| ETH | 2024 | 366.0 | 22.05 | 18.37 |
+| ETH | 2025 | 365.0 | 8.53 | 7.11 |
+| ETH | 2026 | 330.4 | 5.73 | 4.78 |
+
+**Result: the same in dollars** ($1,000 of coin, a $1,000 short, 5x, 5 bps slippage, 1,268.4 days)
+
+| Coin | Capital | Gross earned | Costs | Net earned |
+|---|---|---|---|---|
+| BTC | $1,200 | $492.14 | $4.30 | $487.84 |
+| ETH | $1,200 | $491.47 | $4.30 | $487.17 |
+
+**What the numbers show**
+- Fees and slippage together take about 0.12 percentage points a year off the yield on notional. Slippage from 0 to 10 bps changes the net yield by about 0.12 points. For a carry that opens and closes once, costs are small.
+- The capital split matters more. It turns 14% on notional into about 11.7% on capital at 5x.
+- Leverage changes the yield on capital a lot (BTC 9.36% at 2x, 12.76% at 10x, with 5 bps), but a higher leverage also means a smaller price rise can liquidate the short.
+- The yield falls over time. On capital at 5x, BTC earned 20.11% in 2024, 8.86% in 2025 and 4.66% in 2026.
+
+**Decisions**
+- **Taker fees are used,** the cautious case. Maker orders would be cheaper (0.110% per round trip) but are not guaranteed to fill.
+- **Base rates are used,** not volume discounts or staking discounts. A small account sits at the base tier.
+- **The base case is 5 bps slippage and 5x leverage,** a middle choice. The other levels are shown next to it.
+- **The cost is charged once,** for one round trip over the whole period. When a strategy rule trades many times, the cost function in `funding_carry/costs.py` will be used for each round trip.
+- **Results are shown as percentages of notional.** The $1,000 example is only for illustration, because the percentages do not depend on the amount. Slippage would grow with a larger size.
+
+**Limits**
+- **Liquidation of the short is not modelled,** because we have no price data. If the price rises a lot, the short's margin can run out. A rough estimate (not tested): at 10x a rise of about 9% could do it (10% margin minus about 1.25% maintenance margin for BTC), and at 2x about 49%.
+- **The fee base is not confirmed.** The fees page does not say outright that the fee is charged on the dollar value of the trade. This is the usual way, but it is not checked against a real fill yet.
+- **Spot leg in 2023:** we have not checked when spot BTC and ETH could be bought on Hyperliquid. The spot fee is Hyperliquid's, used as an assumption.
+- **Slippage and leverage are assumptions,** not data.
+- **Portfolio margin is not modelled.** Hyperliquid's docs describe a unified account where HYPE and BTC count as collateral and the carry trade pays interest only on the margin. The page does not say when it went live and does not mention ETH.
+- Hyperliquid only.

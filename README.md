@@ -29,7 +29,10 @@ Table clean_funding in the same database file  (used for all calculations)
    │  Step 05: always-on carry, adding up the funding earned hour by hour
    ▼
 Table carry_always_on and a chart  (gross yield, before costs)
-   │  Next: strategy, costs, profit and loss, metrics
+   │  Step 06: subtract fees and slippage, divide by the capital needed
+   ▼
+Table carry_totals and printed tables  (net yield)
+   │  Next: lending-rate comparison, strategy rule, metrics
    ▼
 Report
 ```
@@ -108,7 +111,7 @@ We pretend to hold $1 of the coin and short $1 of its perp every hour, and never
 
 Result on the real data, from 8 June 2023 to 27 November 2026. These numbers are **gross**: no fees, no slippage, and no split of capital between the coin and the short's margin.
 
-| Coin | Yield per year | Earned (% of notional) | Negative-funding hours | Worst drop |
+| Coin | Yield per year | Earned in total (% of notional) | Negative-funding hours | Worst drop |
 |---|---|---|---|---|
 | BTC | 14.16% | 49.21% | 3,816 of 30,441 | 1.12% (18 Sep 2023) |
 | ETH | 14.14% | 49.15% | 4,145 of 30,441 | 0.94% (31 May 2023) |
@@ -119,6 +122,54 @@ Result on the real data, from 8 June 2023 to 27 November 2026. These numbers are
 | ETH | 20.08% | 22.05% | 8.53% | 5.73% |
 
 The chart is saved at `docs/figures/step05_cumulative_funding.png`.
+
+## Costs and capital (step 06)
+
+Step 05 is the gross yield. Step 06 takes off what it costs to run the trade and divides by the cash it needs.
+
+| What | Where the number comes from |
+|---|---|
+| Fees | Hyperliquid docs (base rates: perps taker 0.045%, spot taker 0.070%) |
+| Slippage | Our assumption: 0, 5 and 10 basis points per trade (1 basis point = 0.01%) |
+| Capital | Our assumption: the short's leverage is 2x, 5x or 10x |
+
+- **Notional** means the dollar size of the position, for example $1,000 of coin and a $1,000 short. It is not your total cash.
+- **Capital** is the cash you lock up: the notional plus the margin for the short. At 2x the margin is 1/2 of the notional (capital 1.5), at 5x it is 1/5 (capital 1.2), at 10x it is 1/10 (capital 1.1).
+- **One round trip is 4 trades:** buy the coin, short the perp, sell the coin, buy back the perp. Fees are 2 × (0.070% + 0.045%) = 0.23% of notional. With 5 basis points of slippage per trade, slippage is 4 × 0.05% = 0.20%, so the total is 0.43%.
+- The cost is paid once, over the whole period, because the always-on carry opens once and closes once.
+
+**Dates.** The data starts on 12 May 2023. The main backtest starts on 8 June 2023, when hourly payments begin, because the early 8-hour period may have used a different formula. Step 05's "all history" rows use 12 May. Step 06 uses 8 June only. This is why 2023 differs between the step 05 and step 06 tables.
+
+**Units.** "Earned in total" is the sum over the whole period (1,268.4 days). "Yield per year" is that total divided by the days and multiplied by 365. A one-off cost is first subtracted from the total, then the result is turned into a yearly number.
+
+Result, 5 basis points of slippage, 8 June 2023 to 27 November 2026:
+
+| Coin | Gross yield per year | Net yield per year on notional | Net per year on capital, 2x | 5x | 10x |
+|---|---|---|---|---|---|
+| BTC | 14.16% | 14.04% | 9.36% | 11.70% | 12.76% |
+| ETH | 14.14% | 14.02% | 9.35% | 11.68% | 12.74% |
+
+- Fees and slippage together take about 0.12 percentage points a year off the yield.
+- Slippage from 0 to 10 basis points changes the net yield by about 0.12 percentage points.
+- Leverage changes the yield on capital a lot (9.36% at 2x, 12.76% at 10x for BTC), but a higher leverage also means the short can be liquidated by a smaller price rise. This is not modelled.
+
+Per year, on capital at 5x (2023 starts on 8 June, fees not spread over the years):
+
+| Year | BTC | ETH |
+|---|---|---|
+| 2023 (207 days) | 13.70% | 19.57% |
+| 2024 | 20.11% | 18.37% |
+| 2025 | 8.86% | 7.11% |
+| 2026 (330 days) | 4.66% | 4.78% |
+
+In dollars, for $1,000 of coin and a $1,000 short at 5x (capital $1,200) with 5 basis points of slippage, over 1,268.4 days:
+
+| Coin | Gross earned | Costs | Net earned |
+|---|---|---|---|
+| BTC | $492.14 | $4.30 | $487.84 |
+| ETH | $491.47 | $4.30 | $487.17 |
+
+Not modelled: liquidation of the short if the price rises, the fee of the spot leg in 2023 (we use Hyperliquid's spot fee as an assumption), and Hyperliquid's portfolio margin.
 
 ## Run it
 
@@ -172,6 +223,14 @@ uv run python -m pipeline.step05_carry_always_on
 
 You should see: a row-count check (61,046 rows in both tables), the yield tables for all history, the hourly period and each calendar year, the worst drop, and the line `chart saved to docs/figures/step05_cumulative_funding.png`.
 
+**Step 06: costs and capital**
+
+```
+uv run python -m pipeline.step06_net_carry
+```
+
+You should see: a check that gross earned matches step 05 (BTC 49.21, ETH 49.15), the cost of one round trip (0.23%, 0.43%, 0.63%), an 18-row grid of net yields (2 coins × 3 slippage levels × 3 leverages), a per-year table, and the $1,000 example.
+
 ## Steps so far
 
 | Step | Files | What it does |
@@ -181,10 +240,11 @@ You should see: a row-count check (61,046 rows in both tables), the yield tables
 | 03 | `pipeline/step03_check_intervals.py`, `sql/step03_funding_gaps.sql` | Measures the hours between payments and prints a summary |
 | 04 | `pipeline/step04_clean_funding.py`, `sql/step04_clean_funding.sql` | Builds the clean table `clean_funding` and prints checks |
 | 05 | `pipeline/step05_carry_always_on.py`, `sql/step05_carry_always_on.sql` | Builds `carry_always_on`: income, running total and drawdown per hour. Prints yield tables and saves a chart |
+| 06 | `pipeline/step06_net_carry.py`, `sql/step06_carry_totals.sql`, `funding_carry/costs.py` | Takes off fees and slippage and divides by the capital needed. Prints net yield tables |
 
 ## Folder layout
 
-- `funding_carry/` holds code that other files import, such as the Hyperliquid API client.
+- `funding_carry/` holds code that other files import, such as the Hyperliquid API client and the fee numbers.
 - `pipeline/` holds the numbered steps that you run, in order.
 - `sql/` holds the SQL queries, numbered like the steps.
 - `tests/` holds the tests, including one that checks the strategy never uses future data.
@@ -201,9 +261,11 @@ You should see: a row-count check (61,046 rows in both tables), the yield tables
 
 ## Status
 
-Data stage: steps 01 to 04 are done. Step 05 (the always-on carry, gross) is done. Next: costs (fees and slippage), then a lending rate to compare against, then the strategy rule.
+Data stage: steps 01 to 04 are done. Step 05 (the always-on carry, gross) and step 06 (costs and capital) are done. Next: a lending-rate comparison, then the strategy rule.
 
 ## Sources
 
 - Hyperliquid docs on funding: https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding
 - Public notes that list the same 8-hour to hourly switch: https://github.com/JohnGavin/historical/issues/1072
+- Hyperliquid docs on fees (read on 28 Nov 2026): https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees
+- Hyperliquid docs on portfolio margin (read, not modelled): https://hyperliquid.gitbook.io/hyperliquid-docs/trading/portfolio-margin
