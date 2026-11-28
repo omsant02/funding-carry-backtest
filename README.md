@@ -26,6 +26,9 @@ Findings: 8-hour payments, then hourly payments, and 3 missing payments
    │  Step 04: we build a clean table from raw_funding
    ▼
 Table clean_funding in the same database file  (used for all calculations)
+   │  Step 05: always-on carry, adding up the funding earned hour by hour
+   ▼
+Table carry_always_on and a chart  (gross yield, before costs)
    │  Next: strategy, costs, profit and loss, metrics
    ▼
 Report
@@ -86,17 +89,88 @@ The clean table `clean_funding` fixes them without losing or inventing data. Her
 
 More detail is in [`docs/build_log.md`](docs/build_log.md).
 
+## The always-on carry (step 05)
+
+We pretend to hold $1 of the coin and short $1 of its perp every hour, and never stop. Each hour the short side receives the funding rate, or pays it if the rate is negative. The price moves cancel, so only funding is left. Example with 6 hourly rows (rates in % of notional, the 3rd payment is missing):
+
+| Hour | Funding rate | `income` | `cumulative_income` | Highest so far | `drawdown` |
+|---|---|---|---|---|---|
+| 1 | +0.00125 | +0.00125 | 0.00125 | 0.00125 | 0 |
+| 2 | +0.00125 | +0.00125 | 0.00250 | 0.00250 | 0 |
+| 3 | empty | 0 | 0.00250 | 0.00250 | 0 |
+| 4 | −0.00250 | −0.00250 | 0.00000 | 0.00250 | −0.00250 |
+| 5 | +0.00125 | +0.00125 | 0.00125 | 0.00250 | −0.00125 |
+| 6 | +0.00125 | +0.00125 | 0.00250 | 0.00250 | 0 |
+
+- `income`: the funding rate of that hour (0 if missing).
+- `cumulative_income`: the running total.
+- `drawdown`: the running total minus its highest value so far.
+
+Result on the real data, from 8 June 2023 to 27 November 2026. These numbers are **gross**: no fees, no slippage, and no split of capital between the coin and the short's margin.
+
+| Coin | Yield per year | Earned (% of notional) | Negative-funding hours | Worst drop |
+|---|---|---|---|---|
+| BTC | 14.16% | 49.21% | 3,816 of 30,441 | 1.12% (18 Sep 2023) |
+| ETH | 14.14% | 49.15% | 4,145 of 30,441 | 0.94% (31 May 2023) |
+
+| Yield per year | 2023 (234 days) | 2024 | 2025 | 2026 (330 days) |
+|---|---|---|---|---|
+| BTC | 13.52% | 24.14% | 10.63% | 5.59% |
+| ETH | 20.08% | 22.05% | 8.53% | 5.73% |
+
+The chart is saved at `docs/figures/step05_cumulative_funding.png`.
+
 ## Run it
 
-Run these from the main folder of the repo:
+Run each command from the main folder of the repo. Numbers are as of 27 Nov 2026. The data keeps growing, so later runs differ slightly.
+
+**Set up the environment**
 
 ```
 uv sync
-uv run python -m pipeline.step01_fetch_funding     # takes about 5 minutes, downloads and saves the CSV files
-uv run python -m pipeline.step02_load_raw          # loads the CSV files into DuckDB
-uv run python -m pipeline.step03_check_intervals   # prints the first 50 and last 50 payments and a summary
-uv run python -m pipeline.step04_clean_funding     # builds clean_funding and prints checks
 ```
+
+Installs the Python packages from `pyproject.toml`.
+
+**Step 01: download the funding history** (about 5 minutes)
+
+```
+uv run python -m pipeline.step01_fetch_funding
+```
+
+You should see: one progress line every 10 requests, then `data/raw/funding_BTC.csv` and `funding_ETH.csv` with 30,520 rows each, from 2023-05-12 to 2026-11-27.
+
+**Step 02: load the CSV files into DuckDB**
+
+```
+uv run python -m pipeline.step02_load_raw
+```
+
+You should see: the table `raw_funding` in `data/funding.duckdb`, 30,520 rows per coin.
+
+**Step 03: check the time between payments**
+
+```
+uv run python -m pipeline.step03_check_intervals
+```
+
+You should see: the first 50 and last 50 payments, then a summary per coin: 1 first payment, 81 payments 8 hours apart, 30,435 payments 1 hour apart and 3 payments 2 hours apart.
+
+**Step 04: build the clean table**
+
+```
+uv run python -m pipeline.step04_clean_funding
+```
+
+You should see: `clean_funding` with 30,523 rows per coin (30,520 real and 3 missing), 82 rows with `hours_covered` 8 and 30,441 with 1, and 0 duplicates.
+
+**Step 05: always-on carry**
+
+```
+uv run python -m pipeline.step05_carry_always_on
+```
+
+You should see: a row-count check (61,046 rows in both tables), the yield tables for all history, the hourly period and each calendar year, the worst drop, and the line `chart saved to docs/figures/step05_cumulative_funding.png`.
 
 ## Steps so far
 
@@ -106,6 +180,7 @@ uv run python -m pipeline.step04_clean_funding     # builds clean_funding and pr
 | 02 | `pipeline/step02_load_raw.py` | Loads the CSV files into the DuckDB table `raw_funding` |
 | 03 | `pipeline/step03_check_intervals.py`, `sql/step03_funding_gaps.sql` | Measures the hours between payments and prints a summary |
 | 04 | `pipeline/step04_clean_funding.py`, `sql/step04_clean_funding.sql` | Builds the clean table `clean_funding` and prints checks |
+| 05 | `pipeline/step05_carry_always_on.py`, `sql/step05_carry_always_on.sql` | Builds `carry_always_on`: income, running total and drawdown per hour. Prints yield tables and saves a chart |
 
 ## Folder layout
 
@@ -113,7 +188,7 @@ uv run python -m pipeline.step04_clean_funding     # builds clean_funding and pr
 - `pipeline/` holds the numbered steps that you run, in order.
 - `sql/` holds the SQL queries, numbered like the steps.
 - `tests/` holds the tests, including one that checks the strategy never uses future data.
-- `docs/` holds the build log and, later, the final report.
+- `docs/` holds the build log, the figures and, later, the final report.
 - `data/` holds the downloaded CSV files and the database. It is not stored in git.
 
 ## Plan
@@ -126,7 +201,7 @@ uv run python -m pipeline.step04_clean_funding     # builds clean_funding and pr
 
 ## Status
 
-Data stage: steps 01 to 04 are done. Next: decide what else the strategy needs (a lending rate to compare against, and possibly prices for the costs), then write the strategy rule.
+Data stage: steps 01 to 04 are done. Step 05 (the always-on carry, gross) is done. Next: costs (fees and slippage), then a lending rate to compare against, then the strategy rule.
 
 ## Sources
 

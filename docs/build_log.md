@@ -166,3 +166,81 @@ The 3 missing payments, the same for BTC and ETH: 2023-07-02 20:00, 2023-08-23 2
 - **The 3 missing payments are added as empty rows** marked `is_missing`. In the clean table the rate stays empty. We do not guess a rate there.
 - **Missing payments count as zero income in the calculations.** The hour stays in the time covered, so the yield is slightly understated. This is the cautious choice, and we use the same rule for every venue. Funding is almost certainly paid every hour, so zero is an assumption, not a fact. The effect is about 3 hours out of 30,441, roughly 0.001 percentage points of yield on BTC. In the 10-row example the same rule moves the daily yield from 0.0003 to 0.0002625, a big change on a tiny sample, but not on the real table.
 - **The raw table is kept.** If anything looks wrong in the clean table, we can compare it with the original.
+
+## Step 05: always-on carry (gross yield)
+
+- **Goal:** find out what the carry would have earned if we had held it every hour, with no rule and no costs. Later steps (costs, a rule) start from this.
+- **Files:** `sql/step05_carry_always_on.sql` builds the table. `pipeline/step05_carry_always_on.py` runs it, prints the results and saves a chart.
+- **Run:** `uv run python -m pipeline.step05_carry_always_on`
+- **Output:** the table `carry_always_on` in `data/funding.duckdb` (61,046 rows, 30,523 per coin), the printed tables below, and the chart `docs/figures/step05_cumulative_funding.png`.
+
+**The idea.** Hold $1 of the coin and short $1 of its perp, every hour. The two price moves cancel, so funding is the only thing left. Each hour we earn the funding rate, or pay it if it is negative.
+
+**How it works** (rates in % of notional, the 3rd payment is missing)
+
+| Hour | Funding rate | `income` | `cumulative_income` | Highest so far | `drawdown` |
+|---|---|---|---|---|---|
+| 1 | +0.00125 | +0.00125 | 0.00125 | 0.00125 | 0 |
+| 2 | +0.00125 | +0.00125 | 0.00250 | 0.00250 | 0 |
+| 3 | empty | 0 | 0.00250 | 0.00250 | 0 |
+| 4 | −0.00250 | −0.00250 | 0.00000 | 0.00250 | −0.00250 |
+| 5 | +0.00125 | +0.00125 | 0.00125 | 0.00250 | −0.00125 |
+| 6 | +0.00125 | +0.00125 | 0.00250 | 0.00250 | 0 |
+
+- `income` is the funding rate of that hour, and 0 if the payment is missing.
+- `cumulative_income` is the running total (a window function: `SUM(...) OVER (PARTITION BY coin ORDER BY paid_at)`).
+- `drawdown` is the running total minus the highest value so far (`MAX(...) OVER`). The start counts as 0, so a loss at the start also shows.
+- Yield per year = earned ÷ days covered × 365, where days covered = the sum of `hours_covered` ÷ 24.
+
+**Checks**
+- The new table has as many rows as `clean_funding`: 61,046 = 2 × 30,523, so nothing was lost.
+- 48.57 ÷ 1,295.7 days × 365 = 13.68%, the same as the printed value for BTC over all history.
+- Days covered: 30,441 hourly payments ÷ 24 = 1,268.4, plus 82 early payments × 8 ÷ 24 = 27.3, gives 1,295.7.
+
+**Result** (as of 27 Nov 2026, gross, in % of notional)
+
+All history (from 12 May 2023, includes the early 8-hour period):
+
+| Coin | Days | Earned | Yield per year | Negative payments |
+|---|---|---|---|---|
+| BTC | 1,295.7 | 48.57 | 13.68 | 3,872 |
+| ETH | 1,295.7 | 48.72 | 13.72 | 4,179 |
+
+Hourly period only (from 8 Jun 2023):
+
+| Coin | Days | Earned | Yield per year | Negative payments |
+|---|---|---|---|---|
+| BTC | 1,268.4 | 49.21 | 14.16 | 3,816 |
+| ETH | 1,268.4 | 49.15 | 14.14 | 4,145 |
+
+Per calendar year (2023 and 2026 are partial years, so look at the days):
+
+| Coin | Year | Days | Earned | Yield per year | Negative payments |
+|---|---|---|---|---|---|
+| BTC | 2023 | 234.3 | 8.68 | 13.52 | 1,143 |
+| BTC | 2024 | 366.0 | 24.20 | 24.14 | 339 |
+| BTC | 2025 | 365.0 | 10.63 | 10.63 | 783 |
+| BTC | 2026 | 330.4 | 5.06 | 5.59 | 1,607 |
+| ETH | 2023 | 234.3 | 12.89 | 20.08 | 623 |
+| ETH | 2024 | 366.0 | 22.11 | 22.05 | 608 |
+| ETH | 2025 | 365.0 | 8.53 | 8.53 | 1,457 |
+| ETH | 2026 | 330.4 | 5.19 | 5.73 | 1,491 |
+
+Worst drop of the running total: BTC −1.120 on 2023-09-18 10:00, ETH −0.937 on 2023-05-31 08:00 (in % of notional).
+
+**What the numbers show**
+- The yield is positive in every year and lower in the later years: BTC 24.14% in 2024, 10.63% in 2025, 5.59% in 2026.
+- About 1 hour in 8 had negative funding.
+- These numbers are gross, so costs can only lower them.
+
+**Decisions**
+- **A missing payment counts as zero income**, and its hour stays in the time covered. This slightly understates the yield. It is the cautious choice, and we use the same rule for every venue.
+- **The main number is the hourly period (from 8 June 2023).** The early 8-hour period may have used a different formula, so we report it separately.
+- **Everything is a percentage of notional**, not of total capital. Real capital is split between the coin and the short's margin, so the return on capital is lower. The costs step will model this.
+- **No prices yet.** The price moves cancel in a delta-neutral position.
+
+**Limits**
+- No fees, no slippage, no capital split.
+- Hyperliquid only.
+- The running total does not show how long a bad stretch lasts. A later metrics step will measure that.
+- Commit: see `git log`.
